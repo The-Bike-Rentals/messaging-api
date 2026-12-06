@@ -1,13 +1,11 @@
 /**
  * WhatsApp Service
  * Manages multiple Baileys client instances.
- * Auth state is kept in-memory; session metadata is persisted in MongoDB.
+ * Auth state is persisted per session on disk; metadata is stored in MongoDB.
  *
  * NOTE: @whiskeysockets/baileys v7+ is an ESM-only package.
  * We load it once via dynamic import() and cache the result.
  */
-const { Boom } = require('@hapi/boom');
-
 // ─── ESM interop: load baileys once and cache ─────────────────────────────────
 let _baileys = null;
 async function _getBaileys() {
@@ -26,7 +24,7 @@ const Message = require('../models/Message');
 const config = require('../config');
 const logger = require('../utils/logger');
 
-// In-memory map: sessionId => { socket, store, authState }
+// Keep lifecycle state during reconnects so deletion can cancel pending work.
 const sessions = new Map();
 
 // Socket.io instance (injected at startup)
@@ -37,9 +35,16 @@ function setIO(io) {
 
 // ─── Auth state directory (per session) ─────────────────────────────────────
 function authDir(sessionId) {
-  const dir = path.join(__dirname, '../../.sessions', sessionId);
-  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-  return dir;
+  if (typeof sessionId !== 'string' || !/^[a-zA-Z0-9_-]+$/.test(sessionId)) {
+    const err = new Error('Session ID must contain only letters, numbers, underscores or hyphens');
+    err.statusCode = 400;
+    throw err;
+  }
+  return path.join(__dirname, '../../.sessions', sessionId);
+}
+
+function isCurrentSession(sessionId, entry) {
+  return sessions.get(sessionId) === entry && !entry.stopped;
 }
 
 // ─── Emit events to connected browser clients ────────────────────────────────
@@ -130,54 +135,67 @@ async function persistMessage(sessionId, direction, rawMsg, channel = 'whatsapp'
 
 // ─── Create a new Baileys session ────────────────────────────────────────────
 async function createSession(sessionId, label = '', webhookUrl = '') {
+  authDir(sessionId);
   if (sessions.has(sessionId)) {
     throw new Error(`Session ${sessionId} already exists`);
   }
 
-  // Upsert DB record
-  let dbSession = await Session.findOneAndUpdate(
-    { sessionId },
-    {
-      sessionId,
-      label,
-      webhookUrl,
-      status: 'initializing',
-      qrCode: '',
-      retryCount: 0,
-    },
-    { upsert: true, new: true }
-  );
+  const entry = {
+    sock: null,
+    store: { contacts: {}, chats: {}, messages: {} },
+    state: null,
+    status: 'initializing',
+    retryCount: 0,
+    stopped: false,
+    reconnectTimer: null,
+    credsWrites: Promise.resolve(),
+    connectionUpdates: Promise.resolve(),
+    startPromise: null,
+  };
+  sessions.set(sessionId, entry);
 
-  await _startSocket(sessionId, dbSession);
-  return dbSession;
+  entry.startPromise = (async () => {
+    const dbSession = await Session.findOneAndUpdate(
+      { sessionId },
+      { sessionId, label, webhookUrl, status: 'initializing', qrCode: '', retryCount: 0 },
+      { upsert: true, new: true }
+    );
+    if (isCurrentSession(sessionId, entry)) await _startSocket(sessionId, entry);
+    return dbSession;
+  })();
+
+  try {
+    return await entry.startPromise;
+  } catch (err) {
+    if (isCurrentSession(sessionId, entry)) {
+      entry.stopped = true;
+      if (entry.sock) await entry.sock.end(undefined);
+      await Session.findOneAndUpdate({ sessionId }, { status: 'disconnected', qrCode: '' });
+      sessions.delete(sessionId);
+    }
+    throw err;
+  }
 }
 
 // ─── Internal: start / restart a Baileys socket ──────────────────────────────
-async function _startSocket(sessionId, dbSession) {
+async function _startSocket(sessionId, entry) {
   const {
     default: makeWASocket,
-    fetchLatestBaileysVersion,
     useMultiFileAuthState,
     DisconnectReason,
     Browsers,
   } = await _getBaileys();
 
-  const { version } = await fetchLatestBaileysVersion();
+  if (!isCurrentSession(sessionId, entry)) return;
   const { state, saveCreds } = await useMultiFileAuthState(authDir(sessionId));
+  if (!isCurrentSession(sessionId, entry)) return;
 
-  // Simple in-memory store (contacts, chats, messages)
-  const store = {
-    contacts: {},
-    chats: {},
-    messages: {},   // jid → [{key, message, ...}]
-  };
+  const { store } = entry;
 
   const sock = makeWASocket({
-    version,
     logger: pino({ level: 'silent' }),
-    printQRInTerminal: false,
     auth: state,
-    browser: Browsers.macOS('Desktop'),
+    browser: Browsers.macOS('Chrome'),
     syncFullHistory: false,
     markOnlineOnConnect: true,
     getMessage: async (key) => {
@@ -188,66 +206,112 @@ async function _startSocket(sessionId, dbSession) {
     },
   });
 
-  sessions.set(sessionId, { sock, store, state });
+  entry.sock = sock;
+  entry.state = state;
 
   // ── Creds ──
-  sock.ev.on('creds.update', saveCreds);
+  sock.ev.on('creds.update', () => {
+    if (!isCurrentSession(sessionId, entry) || entry.sock !== sock) return;
+    entry.credsWrites = entry.credsWrites.then(saveCreds).catch((err) => {
+      logger.error({ err, sessionId }, 'Failed to save WhatsApp credentials');
+      emit('session_error', { sessionId, message: 'Failed to save WhatsApp credentials' });
+    });
+  });
 
   // ── Connection updates ──
-  sock.ev.on('connection.update', async (update) => {
+  const handleConnectionUpdate = async (update) => {
+    if (!isCurrentSession(sessionId, entry) || entry.sock !== sock) return;
     const { connection, lastDisconnect, qr } = update;
 
     if (qr) {
       const qrBase64 = await QRCode.toDataURL(qr);
+      if (!isCurrentSession(sessionId, entry)) return;
       await Session.findOneAndUpdate({ sessionId }, { status: 'qr_pending', qrCode: qrBase64 });
+      if (!isCurrentSession(sessionId, entry)) return;
+      entry.status = 'qr_pending';
       emit('qr', { sessionId, qrCode: qrBase64 });
+      emit('session_status', { sessionId, status: 'qr_pending' });
       logger.info({ sessionId }, 'QR code ready');
     }
 
     if (connection === 'close') {
-      const statusCode = lastDisconnect?.error instanceof Boom
-        ? lastDisconnect.error.output?.statusCode
-        : null;
+      const statusCode = lastDisconnect?.error?.output?.statusCode;
       const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
+      const restartRequired = statusCode === DisconnectReason.restartRequired;
 
       logger.warn({ sessionId, statusCode, shouldReconnect }, 'Connection closed');
 
       if (shouldReconnect) {
-        const current = await Session.findOne({ sessionId });
-        const retries = (current?.retryCount || 0) + 1;
+        const retries = entry.retryCount + (restartRequired ? 0 : 1);
         if (retries <= config.whatsapp.maxReconnectRetries) {
-          await Session.findOneAndUpdate({ sessionId }, { status: 'initializing', retryCount: retries });
+          entry.status = 'initializing';
+          entry.retryCount = retries;
+          await Session.findOneAndUpdate({ sessionId }, { status: 'initializing', qrCode: '', retryCount: retries });
+          if (!isCurrentSession(sessionId, entry)) return;
           emit('session_status', { sessionId, status: 'initializing', retryCount: retries });
-          setTimeout(() => _startSocket(sessionId, current), config.whatsapp.reconnectIntervalMs);
+          if (entry.reconnectTimer) clearTimeout(entry.reconnectTimer);
+          entry.reconnectTimer = setTimeout(() => {
+            entry.reconnectTimer = null;
+            if (!isCurrentSession(sessionId, entry)) return;
+            entry.startPromise = (async () => {
+              await entry.credsWrites;
+              if (isCurrentSession(sessionId, entry)) await _startSocket(sessionId, entry);
+            })().catch(async (err) => {
+              logger.error({ err, sessionId }, 'Failed to reconnect WhatsApp session');
+              if (!isCurrentSession(sessionId, entry)) return;
+              entry.stopped = true;
+              await Session.findOneAndUpdate({ sessionId }, { status: 'disconnected', qrCode: '' });
+              if (!entry.stopping) sessions.delete(sessionId);
+              emit('session_status', { sessionId, status: 'disconnected' });
+              emit('session_error', { sessionId, message: 'Failed to reconnect WhatsApp session' });
+            });
+            entry.startPromise.catch((err) => {
+              logger.error({ err, sessionId }, 'Failed to persist reconnect failure');
+              emit('session_error', { sessionId, message: 'Failed to persist reconnect failure' });
+            });
+          }, restartRequired ? 0 : config.whatsapp.reconnectIntervalMs);
         } else {
-          await Session.findOneAndUpdate({ sessionId }, { status: 'disconnected' });
+          entry.stopped = true;
+          await Session.findOneAndUpdate({ sessionId }, { status: 'disconnected', qrCode: '' });
           emit('session_status', { sessionId, status: 'disconnected' });
-          sessions.delete(sessionId);
+          if (!entry.stopping) sessions.delete(sessionId);
         }
       } else {
+        entry.stopped = true;
+        await entry.credsWrites;
+        fs.rmSync(authDir(sessionId), { recursive: true, force: true });
         await Session.findOneAndUpdate({ sessionId }, { status: 'logged_out', qrCode: '' });
         emit('session_status', { sessionId, status: 'logged_out' });
-        sessions.delete(sessionId);
+        if (!entry.stopping) sessions.delete(sessionId);
       }
     }
 
     if (connection === 'open') {
-      const { me } = sock;
+      const me = sock.user || state.creds.me;
+      entry.status = 'connected';
+      entry.retryCount = 0;
       await Session.findOneAndUpdate(
         { sessionId },
         {
           status: 'connected',
           phoneNumber: me?.id ? me.id.split(':')[0] : '',
           pushName: me?.name || '',
-          platform: sock.ws?.url || '',
+          platform: String(sock.ws?.url || ''),
           qrCode: '',
           retryCount: 0,
           lastSeen: new Date(),
         }
       );
+      if (!isCurrentSession(sessionId, entry)) return;
       emit('session_status', { sessionId, status: 'connected', me });
       logger.info({ sessionId, me }, 'WhatsApp connected');
     }
+  };
+  sock.ev.on('connection.update', (update) => {
+    entry.connectionUpdates = entry.connectionUpdates.then(() => handleConnectionUpdate(update)).catch((err) => {
+      logger.error({ err, sessionId }, 'Failed to process WhatsApp connection update');
+      emit('session_error', { sessionId, message: 'Failed to process WhatsApp connection update' });
+    });
   });
 
   // ── Populate store with contacts & chats ──
@@ -307,40 +371,70 @@ async function restoreAllSessions() {
   logger.info({ count: dbSessions.length }, 'Restoring WhatsApp sessions');
   for (const s of dbSessions) {
     try {
-      await _startSocket(s.sessionId, s);
+      await createSession(s.sessionId, s.label, s.webhookUrl);
     } catch (err) {
       logger.error({ err, sessionId: s.sessionId }, 'Failed to restore session');
     }
   }
 }
 
+async function stopSession(sessionId, entry, logout = false) {
+  entry.stopping = true;
+  entry.stopped = true;
+  if (entry.reconnectTimer) {
+    clearTimeout(entry.reconnectTimer);
+    entry.reconnectTimer = null;
+  }
+  try {
+    await entry.startPromise;
+  } catch (err) {
+    logger.error({ err, sessionId }, 'Session startup failed while stopping');
+  }
+  if (entry.sock) {
+    if (logout && entry.state?.creds.registered) await entry.sock.logout();
+    else await entry.sock.end(undefined);
+  }
+  await Promise.all([entry.credsWrites, entry.connectionUpdates]);
+}
+
 // ─── Delete a session ─────────────────────────────────────────────────────────
 async function deleteSession(sessionId) {
-  const entry = sessions.get(sessionId);
-  if (entry) {
-    try { entry.sock.end(undefined); } catch (_) {}
-    sessions.delete(sessionId);
-  }
-  await Session.findOneAndUpdate({ sessionId }, { status: 'logged_out', qrCode: '' });
-  // Remove auth files
   const dir = authDir(sessionId);
-  if (fs.existsSync(dir)) fs.rmSync(dir, { recursive: true, force: true });
+  const entry = sessions.get(sessionId) || { stopped: true };
+  if (entry.deletePromise) return entry.deletePromise;
+  sessions.set(sessionId, entry);
+  entry.deletePromise = (async () => {
+    await stopSession(sessionId, entry);
+    fs.rmSync(dir, { recursive: true, force: true });
+    await Session.deleteOne({ sessionId });
+    if (sessions.get(sessionId) === entry) sessions.delete(sessionId);
+    emit('session_deleted', { sessionId });
+  })();
+  try {
+    await entry.deletePromise;
+  } catch (err) {
+    entry.deletePromise = null;
+    throw err;
+  }
 }
 
 // ─── Logout a session ─────────────────────────────────────────────────────────
 async function logoutSession(sessionId) {
+  const dir = authDir(sessionId);
   const entry = sessions.get(sessionId);
-  if (entry) {
-    try { await entry.sock.logout(); } catch (_) {}
-    sessions.delete(sessionId);
-  }
+  if (entry) await stopSession(sessionId, entry, true);
+  fs.rmSync(dir, { recursive: true, force: true });
   await Session.findOneAndUpdate({ sessionId }, { status: 'logged_out', qrCode: '' });
+  if (sessions.get(sessionId) === entry) sessions.delete(sessionId);
+  emit('session_status', { sessionId, status: 'logged_out' });
 }
 
 // ─── Get a socket (throws if not found/connected) ────────────────────────────
 function getSocket(sessionId) {
   const entry = sessions.get(sessionId);
-  if (!entry) throw new Error(`Session ${sessionId} not found or not connected`);
+  if (!entry || entry.stopped || entry.status !== 'connected') {
+    throw new Error(`Session ${sessionId} not found or not connected`);
+  }
   return entry;
 }
 
@@ -607,18 +701,18 @@ async function checkNumberExists(sessionId, phone) {
 // ─── Get session info ─────────────────────────────────────────────────────────
 function getSessionInfo(sessionId) {
   const entry = sessions.get(sessionId);
-  if (!entry) return null;
-  const { me } = entry.sock;
+  if (!entry || entry.stopped) return null;
+  const me = entry.sock?.user || entry.state?.creds.me;
   return {
     sessionId,
-    connected: true,
+    connected: entry.status === 'connected',
     me,
-    platform: entry.sock.ws?.url || '',
+    platform: String(entry.sock?.ws?.url || ''),
   };
 }
 
 function getAllSessionIds() {
-  return Array.from(sessions.keys());
+  return Array.from(sessions.keys()).filter((sessionId) => !sessions.get(sessionId).stopped);
 }
 
 module.exports = {

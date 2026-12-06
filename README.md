@@ -1,4 +1,7 @@
-# Message API
+---
+title: Message API
+description: Unified messaging API for WhatsApp, email, and SMS with an admin UI
+---
 
 A unified messaging API supporting **WhatsApp** (via [@whiskeysockets/baileys](https://github.com/WhiskeySockets/Baileys)), **Email** (SMTP), and **SMS** (Generic HTTP / Twilio / Vonage), with an Admin UI.
 
@@ -46,7 +49,7 @@ This project simply wraps Baileys behind an HTTP API and a management UI to make
 
 ## Prerequisites
 
-- Node.js 18+
+- Node.js 22+ (also used by the Docker image)
 - MongoDB (local or Atlas)
 
 ---
@@ -98,9 +101,40 @@ Open **http://localhost:3000/admin/login** → sign in → manage sessions.
 | GET | `/api/whatsapp/sessions` | List all sessions |
 | POST | `/api/whatsapp/sessions` | Create & connect session |
 | GET | `/api/whatsapp/sessions/:id` | Get session details |
-| DELETE | `/api/whatsapp/sessions/:id` | Delete session |
-| POST | `/api/whatsapp/sessions/:id/logout` | Logout session |
+| DELETE | `/api/whatsapp/sessions/:id` | Stop session, cancel reconnects, and remove MongoDB metadata and local auth files |
+| POST | `/api/whatsapp/sessions/:id/logout` | Logout and clear auth files; keep MongoDB metadata |
 | POST | `/api/whatsapp/sessions/:id/reconnect` | Reconnect session |
+
+Session IDs may contain letters, numbers, underscores, and hyphens. The admin UI
+creates IDs using lowercase letters, numbers, and hyphens.
+
+Creating or reconnecting a session opens the QR dialog. QR images are delivered
+live through Socket.IO and recovered from MongoDB when the session list refreshes,
+so a missed socket event does not prevent scanning. A successful pairing triggers
+an immediate socket restart after credentials have been saved.
+
+Expired QR codes and exhausted connection retries leave the session disconnected;
+use **Reconnect** to try again. A WhatsApp logout clears invalid credentials so
+reconnecting can generate a fresh QR. Deleting a session does not delete its
+message history or unlink the device remotely; use **Logout** first to unlink it.
+
+Auth files are stored in `.sessions/<sessionId>` and must remain writable and
+persistent across restarts. Baileys' multi-file auth helper is retained for
+compatibility with existing sessions; upstream deprecates it for production use.
+
+### Dependency and Regression Checks
+
+```bash
+npm ci
+npm test
+npm audit
+```
+
+Baileys is pinned to stable version 7.1.0. The socket uses the protocol version
+bundled with that release rather than fetching an unrelated version at runtime.
+Sharp provides image processing in place of the vulnerable Jimp dependency.
+The npm overrides for Swagger's Glob dependency and Minimatch select patched
+releases until their parents update their dependency ranges.
 
 ### WhatsApp Messages
 

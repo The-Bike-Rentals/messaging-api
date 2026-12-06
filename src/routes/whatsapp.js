@@ -41,7 +41,7 @@ router.post('/sessions', async (req, res) => {
     res.json({ success: true, data: session });
   } catch (err) {
     logger.error({ err }, 'Create session error');
-    res.status(500).json({ success: false, message: err.message });
+    res.status(err.statusCode || 500).json({ success: false, message: err.message });
   }
 });
 
@@ -57,13 +57,14 @@ router.get('/sessions/:sessionId', async (req, res) => {
   }
 });
 
-/** Logout and delete session */
+/** Stop and permanently delete session */
 router.delete('/sessions/:sessionId', async (req, res) => {
   try {
     await wa.deleteSession(req.params.sessionId);
     res.json({ success: true, message: 'Session deleted' });
   } catch (err) {
-    res.status(500).json({ success: false, message: err.message });
+    logger.error({ err }, 'Delete session error');
+    res.status(err.statusCode || 500).json({ success: false, message: err.message });
   }
 });
 
@@ -73,7 +74,8 @@ router.post('/sessions/:sessionId/logout', async (req, res) => {
     await wa.logoutSession(req.params.sessionId);
     res.json({ success: true, message: 'Session logged out' });
   } catch (err) {
-    res.status(500).json({ success: false, message: err.message });
+    logger.error({ err }, 'Logout session error');
+    res.status(err.statusCode || 500).json({ success: false, message: err.message });
   }
 });
 

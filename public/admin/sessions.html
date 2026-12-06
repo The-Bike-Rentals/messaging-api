@@ -146,35 +146,55 @@
 
 <script>
   const socket = io();
+  let qrSessionId = null;
 
   // ── Socket events ──────────────────────────────────────
   socket.on('qr', ({ sessionId, qrCode }) => {
-    const wrap = document.getElementById('qr-wrap');
-    const sidEl = document.getElementById('qr-session-id');
-    wrap.innerHTML = `<img src="${qrCode}" alt="QR Code" />`;
-    if (sidEl) sidEl.textContent = `Session: ${sessionId}`;
-    document.getElementById('qr-modal').classList.add('open');
+    if (!qrSessionId || qrSessionId === sessionId) showQR(sessionId, qrCode);
+    loadSessions();
   });
 
   socket.on('session_status', ({ sessionId, status }) => {
     if (status === 'connected') {
-      closeModal('qr-modal');
+      if (qrSessionId === sessionId) closeModal('qr-modal');
       showToast(`Session "${sessionId}" connected!`, 'success');
       loadSessions();
     } else if (status === 'logged_out') {
+      if (qrSessionId === sessionId) closeModal('qr-modal');
       showToast(`Session "${sessionId}" logged out.`, 'error');
       loadSessions();
     } else {
       loadSessions();
     }
   });
+  socket.on('session_deleted', ({ sessionId }) => {
+    if (qrSessionId === sessionId) closeModal('qr-modal');
+    loadSessions();
+  });
+  socket.on('session_error', ({ sessionId, message }) => {
+    showToast(`Session "${sessionId}": ${message}`, 'error');
+    loadSessions();
+  });
+  socket.on('connect', loadSessions);
 
   // ── Sessions ───────────────────────────────────────────
   async function loadSessions() {
     try {
       const resp = await fetch('/api/whatsapp/sessions');
-      const { data } = await resp.json();
+      if (resp.status === 401) { window.location.href = '/admin/login'; return; }
+      const { success, data, message } = await resp.json();
+      if (!resp.ok || !success || !Array.isArray(data)) throw new Error(message || 'Failed to load sessions');
       renderSessions(data);
+      const selected = data.find(s => s.sessionId === qrSessionId);
+      if (selected?.status === 'qr_pending' && selected.qrCode) {
+        showQR(selected.sessionId, selected.qrCode);
+      } else if (selected?.status === 'initializing') {
+        document.getElementById('qr-wrap').textContent = 'Waiting for QR code...';
+      } else if (selected?.status === 'disconnected') {
+        document.getElementById('qr-wrap').textContent = 'Session disconnected. Close this dialog and click Reconnect to try again.';
+      } else if (qrSessionId && (!selected || selected.status === 'connected' || selected.status === 'logged_out')) {
+        closeModal('qr-modal');
+      }
     } catch (err) {
       showToast('Failed to load sessions', 'error');
     }
@@ -213,7 +233,7 @@
         <td style="font-size:12.5px;color:var(--text-muted);">${lastSeen}</td>
         <td>
           <div class="flex gap-1">
-            ${s.status === 'qr_pending' ? `<button class="btn btn-sm btn-warning" onclick="showQR('${s.sessionId}', '${s.qrCode}')">Show QR</button>` : ''}
+            ${s.status === 'qr_pending' ? `<button class="btn btn-sm btn-warning" onclick="showQR('${s.sessionId}')">Show QR</button>` : ''}
             ${(s.status === 'disconnected' || s.status === 'logged_out') ? `<button class="btn btn-sm btn-primary" onclick="reconnectSession('${s.sessionId}')">Reconnect</button>` : ''}
             ${s.status === 'connected' ? `<button class="btn btn-sm btn-secondary" onclick="logoutSession('${s.sessionId}')">Logout</button>` : ''}
             <button class="btn btn-sm btn-danger" onclick="deleteSession('${s.sessionId}')">Delete</button>
@@ -233,12 +253,14 @@
   }
 
   function showQR(sessionId, qrCode) {
+    qrSessionId = sessionId;
     const wrap = document.getElementById('qr-wrap');
     const sidEl = document.getElementById('qr-session-id');
     if (qrCode) wrap.innerHTML = `<img src="${qrCode}" alt="QR Code" />`;
     else wrap.innerHTML = `<div class="spinner" style="margin:32px auto;display:block;width:40px;height:40px;"></div><p>Waiting for QR code…</p>`;
     sidEl.textContent = `Session: ${sessionId}`;
     document.getElementById('qr-modal').classList.add('open');
+    if (!qrCode) loadSessions();
   }
 
   function openNewSessionModal() {
@@ -267,8 +289,8 @@
       const data = await resp.json();
       if (data.success) {
         closeModal('new-session-modal');
+        showQR(sid, data.data?.qrCode);
         showToast('Session created. Waiting for QR…', 'info');
-        loadSessions();
       } else {
         showToast(data.message, 'error');
       }
@@ -285,7 +307,7 @@
     try {
       const resp = await fetch(`/api/whatsapp/sessions/${sessionId}/reconnect`, { method: 'POST' });
       const data = await resp.json();
-      if (data.success) { showToast('Reconnecting…', 'info'); loadSessions(); }
+      if (data.success) { showQR(sessionId); showToast('Reconnecting…', 'info'); }
       else showToast(data.message, 'error');
     } catch { showToast('Failed to reconnect', 'error'); }
   }
@@ -305,7 +327,11 @@
     try {
       const resp = await fetch(`/api/whatsapp/sessions/${sessionId}`, { method: 'DELETE' });
       const data = await resp.json();
-      if (data.success) { showToast('Session deleted', 'success'); loadSessions(); }
+      if (data.success) {
+        if (qrSessionId === sessionId) closeModal('qr-modal');
+        showToast('Session deleted', 'success');
+        loadSessions();
+      }
       else showToast(data.message, 'error');
     } catch { showToast('Failed to delete session', 'error'); }
   }
@@ -313,9 +339,10 @@
   // ── Modal helpers ──────────────────────────────────────
   function closeModal(id) {
     document.getElementById(id).classList.remove('open');
+    if (id === 'qr-modal') qrSessionId = null;
   }
   document.querySelectorAll('.modal-overlay').forEach(overlay => {
-    overlay.addEventListener('click', (e) => { if (e.target === overlay) overlay.classList.remove('open'); });
+    overlay.addEventListener('click', (e) => { if (e.target === overlay) closeModal(overlay.id); });
   });
 
   // ── Toast ──────────────────────────────────────────────

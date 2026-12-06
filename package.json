@@ -4,13 +4,17 @@
   "description": "Unified messaging API supporting WhatsApp (Baileys), Email, and SMS",
   "main": "src/server.js",
   "type": "commonjs",
+  "engines": {
+    "node": ">=22.0.0"
+  },
   "scripts": {
     "start": "node src/server.js",
     "dev": "nodemon src/server.js",
-    "init-admin": "node src/scripts/initAdmin.js"
+    "init-admin": "node src/scripts/initAdmin.js",
+    "test": "node --test --experimental-test-module-mocks"
   },
   "dependencies": {
-    "@whiskeysockets/baileys": "7.0.0-rc11",
+    "@whiskeysockets/baileys": "7.1.0",
     "axios": "^1.6.7",
     "bcryptjs": "^2.4.3",
     "connect-mongo": "^5.1.0",
@@ -19,19 +23,24 @@
     "ejs": "^4.0.1",
     "express": "^4.18.3",
     "express-session": "^1.18.0",
-    "jimp": "^1.6.0",
     "mongoose": "^8.2.1",
-    "multer": "^1.4.5-lts.1",
-    "nodemailer": "^6.9.12",
+    "multer": "^2.5.0",
+    "nodemailer": "^10.6.3",
     "pino": "^8.19.0",
     "pino-pretty": "^11.0.0",
     "qrcode": "^1.5.4",
+    "sharp": "^0.35.6",
     "socket.io": "^4.7.4",
-    "swagger-jsdoc": "^6.2.8",
-    "swagger-ui-express": "^5.0.1",
-    "uuid": "^9.0.1"
+    "swagger-jsdoc": "^6.3.0",
+    "swagger-ui-express": "^5.0.1"
   },
   "devDependencies": {
     "nodemon": "^3.1.0"
+  },
+  "overrides": {
+    "swagger-jsdoc": {
+      "glob": "^15.0.0"
+    },
+    "minimatch": "^11.0.10"
   }
 }
